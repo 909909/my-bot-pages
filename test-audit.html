@@ -1,0 +1,151 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>LIVE Audit (testing only)</title>
+<style>
+:root{color-scheme:light dark;--bg:#f6f7fb;--card:#fff;--tx:#111827;--line:#d7dbe4;--g:#059669;--r:#dc2626}
+@media(prefers-color-scheme:dark){:root{--bg:#0b1020;--card:#151c31;--tx:#e5e7eb;--line:#2b3553;--g:#34d399;--r:#f87171}}
+body{margin:0;padding:12px;background:var(--bg);color:var(--tx);font:14px system-ui,sans-serif}
+section{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px;margin-bottom:10px}
+h1{font-size:18px;margin:0 0 4px}h2{font-size:15px;margin:0 0 8px}
+button,select,input{font:inherit;padding:8px 10px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--tx);margin:3px 0}
+input{width:60px}.scroll{overflow-x:auto;max-height:420px}
+table{border-collapse:collapse;width:100%;font-size:12px}th,td{border-bottom:1px solid var(--line);padding:6px;text-align:left;white-space:nowrap}
+.w{color:var(--g)}.l{color:var(--r)}#pairs label{display:inline-block;margin:3px 8px 3px 0}
+</style>
+</head>
+<body>
+<section>
+<h1>LIVE Audit: testing only</h1>
+<div>Is page se real trade na lein. Page khula aur screen on rakhein.</div>
+<button id="start">Start</button> <button id="csv">Export CSV</button> <button id="clear">Clear Data</button>
+<div>Timing <select id="sec"><option value="52">Auto / Manual (52 sec)</option><option value="47">Scanner (47 sec)</option></select>
+Confirmations <input id="mc" type="number" min="4" max="9"> Conditions <input id="mn" type="number" min="1" max="7"></div>
+<details><summary>Pairs</summary><div id="pairs"></div></details>
+<div id="status">Band hai.</div>
+</section>
+<section><h2>Dashboard</h2><div id="dash"></div></section>
+<section><h2>Filter Wise Report</h2><div class="scroll"><table id="rep"></table></div></section>
+<section><h2>Signals (aakhri 100)</h2><div class="scroll"><table id="list"></table></div></section>
+<script>
+const API_URL='https://my-bot-strategy.adeedsamad18.workers.dev';
+const PAIRS=["EUR/USD","GBP/USD","USD/JPY","AUD/USD","USD/CAD","USD/CHF","NZD/USD","EUR/GBP","EUR/JPY","GBP/JPY","EUR/CHF","GBP/CHF","AUD/JPY","AUD/CHF","EUR/CAD","GBP/CAD","AUD/CAD","EUR/AUD","GBP/AUD","AUD/NZD"];
+const CONFS=["Pattern Formed","EMA 9/21 Trend","M15 Trend","RSI 14 OK","Key Level Setup","Clean Market","Not Big Candle","Not Weak Wick","Not Overextended"];
+const FILTERS=["Doji Candle","News Time","Long Candle","Fake Breakout","Long Wick","3rd Touch Rejection","Flat + Wick Market","4 Candle Color"];
+const $=id=>document.getElementById(id);
+/* main app ki keys sirf PARHTA hai; apna data audit_ keys mein likhta hai */
+const read=(k,d)=>{try{const v=localStorage.getItem(k);return v===null?d:v}catch(e){return d}};
+const nums=k=>String(read(k,'')).split(',').filter(x=>x!=='').map(Number);
+let rows=[];try{rows=JSON.parse(read('audit_rows','[]'))}catch(e){}
+const save=()=>{try{localStorage.setItem('audit_rows',JSON.stringify(rows))}catch(e){$('status').textContent='Storage full: CSV export karke Clear Data dabayein.'}};
+$('mc').value=read('qlb_minconf',7);$('mn').value=read('qlb_mincond',4);
+$('pairs').innerHTML=PAIRS.map((p,i)=>`<label><input type="checkbox" value="${p}" ${i<5?'checked':''}>${p}</label>`).join('');
+let ws,opening,rid=0,off=0,on=false,done=0,busy=false,lock;const wait=new Map();
+const now=()=>Date.now()+off;
+function open(){
+  if(ws&&ws.readyState===1)return Promise.resolve();
+  if(opening)return opening;
+  const id=read('qlb_deriv_id','').trim();
+  const urls=['wss://api.derivws.com/trading/v1/options/ws/public'+(id?'?app_id='+encodeURIComponent(id):''),'wss://ws.derivws.com/websockets/v3?app_id='+(/^\d+$/.test(id)?id:'1089')];
+  const one=u=>new Promise((ok,no)=>{const s=new WebSocket(u),t=setTimeout(()=>{s.close();no(new Error('Deriv timeout'))},8000);
+    s.onopen=()=>{clearTimeout(t);ws=s;ok()};s.onerror=()=>{clearTimeout(t);no(new Error('Deriv connect nahi hua'))};
+    s.onmessage=e=>{const j=JSON.parse(e.data),w=wait.get(j.req_id);if(w){wait.delete(j.req_id);w(j)}}});
+  opening=one(urls[0]).catch(()=>one(urls[1])).finally(()=>opening=null);
+  return opening;
+}
+async function ask(m){
+  await open();m.req_id=++rid;
+  return new Promise((ok,no)=>{const t=setTimeout(()=>{wait.delete(m.req_id);no(new Error('Deriv reply late'))},6000);
+    wait.set(m.req_id,j=>{clearTimeout(t);j.error?no(new Error(j.error.message)):ok(j)});ws.send(JSON.stringify(m))});
+}
+const candles=async(p,sec,count)=>(await ask({ticks_history:'frx'+p.replace('/',''),style:'candles',granularity:sec,count,end:'latest',adjust_start_time:1})).candles.map(c=>({t:c.epoch*1000,o:+c.open,h:+c.high,l:+c.low,c:+c.close}));
+let news=[];
+async function loadNews(){const u=read('qlb_newsurl','');if(!u)return;try{news=await(await fetch(u)).json()}catch(e){}}
+const newsNear=(p,at)=>Array.isArray(news)&&news.some(e=>e.impact==='High'&&p.split('/').includes(e.country)&&Math.abs(Date.parse(e.date)-at)<=300000);
+const session=t=>['Europe/London','America/New_York'].some(z=>{const[h,m]=new Intl.DateTimeFormat('en-GB',{timeZone:z,hour:'2-digit',minute:'2-digit',hourCycle:'h23'}).format(t).split(':').map(Number);return h===8&&m<5});
+
+function reasons(a,set,pair,cs){
+  const s=a.dir==='UP'?a.report.up:(a.report.dn||a.report.down),by=[];
+  [...new Set([1,2,5,8,...set.mandC])].forEach(i=>{if(!s.confs[i].ok)by.push('Mandatory: '+CONFS[i])});
+  [...new Set([5,...set.mandN])].forEach(i=>{if(!s.conds[i].ok)by.push('C'+(i+1))});
+  if(a.condN<set.minCond)s.conds.forEach((c,i)=>{if(!c.ok&&!by.includes('C'+(i+1)))by.push('C'+(i+1))});
+  if(a.confN<set.minConf)by.push('Confirmation Count');
+  if(a.liveChk&&!a.liveChk[1])by.push('Running Candle');
+  if(session(cs))by.push('Session Block');
+  const f=new Set(a.qfHit||[]);if(newsNear(pair,cs))f.add(2);
+  f.forEach(n=>by.push('Filter '+n));
+  if(!a.trade&&!by.length)by.push('Unknown');
+  return by;
+}
+async function scan(cs){
+  const picked=[...document.querySelectorAll('#pairs input:checked')].map(x=>x.value);
+  const set={otc:false,minConf:Math.max(4,+$('mc').value||7),minCond:Math.max(1,+$('mn').value||4),mandC:nums('qlb_mandc'),mandN:nums('qlb_mandn')};
+  const items=[];
+  await Promise.all(picked.map(async p=>{try{
+    const[c1,m15]=await Promise.all([candles(p,60,38),candles(p,900,60)]);
+    const live=c1.find(x=>x.t===cs-60000),c=c1.filter(x=>x.t<cs-60000),c15=m15.filter(x=>x.t+900000<=now()+1500);
+    if(live&&c.length>=30&&c15.length>=25)items.push({c,live,c15,pair:p});
+  }catch(e){}}));
+  if(!items.length)throw new Error('Fresh data nahi mila (market band ya internet slow)');
+  const res=await(await fetch(API_URL,{method:'POST',headers:{'Content-Type':'text/plain'},body:JSON.stringify({items,set})})).json();
+  if(!res.results)throw new Error('Worker: '+(res.error||'jawab ghalat'));
+  if(now()>=cs-1000)throw new Error('Jawab late aaya, ye candle chhor di');
+  res.results.forEach((a,i)=>{const pair=items[i].pair;if(rows.some(r=>r.pair===pair&&r.cs===cs))return;
+    const by=reasons(a,set,pair,cs);
+    rows.push({pair,cs,dir:a.dir,price:items[i].live.c,by,taken:!by.length,res:'PENDING'})});
+  save();paint();
+  return items.length;
+}
+async function resolve(){
+  const due=rows.filter(r=>r.res==='PENDING'&&now()>r.cs+63000);
+  for(const p of new Set(due.map(r=>r.pair))){
+    const mine=due.filter(r=>r.pair===p),n=Math.min(1000,Math.ceil((now()-Math.min(...mine.map(r=>r.cs)))/60000)+3);
+    try{const c=await candles(p,60,n);mine.forEach(r=>{const k=c.find(x=>x.t===r.cs);
+      if(k){r.price=k.o;r.close=k.c;r.res=k.c===k.o?'REFUND':(r.dir==='UP')===(k.c>k.o)?'WIN':'LOSS'}
+      else if(now()>r.cs+3600000)r.res='NO DATA'})}catch(e){}
+  }
+  if(due.length){save();paint()}
+}
+const count=l=>({n:l.length,w:l.filter(r=>r.res==='WIN').length,l:l.filter(r=>r.res==='LOSS').length});
+const pct=x=>x.w+x.l?Math.round(x.w/(x.w+x.l)*100)+'%':'-';
+function verdict(x){const d=x.w+x.l;if(d<20)return`Data kam hai (${d}/20)`;const w=x.w/d*100;
+  return w>=54?'BEKAAR - Win rok raha hai':w<=46?'KAAM KA HAI - Loss se bacha raha hai':'PAKKA NAHI'}
+const time=t=>new Date(t).toLocaleString('en-GB',{day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'});
+function paint(){
+  const T=count(rows.filter(r=>r.taken)),B=count(rows.filter(r=>!r.taken));
+  $('dash').innerHTML=`<p>Total Signals: <b>${rows.length}</b></p><p>Trades Li Gayi: <b>${T.n}</b> | <span class="w">Win ${T.w}</span> | <span class="l">Loss ${T.l}</span> | Win% ${pct(T)}</p><p>Block Hui: <b>${B.n}</b> | <span class="w">Win hoti ${B.w}</span> | <span class="l">Loss hota ${B.l}</span> | Win% ${pct(B)}</p>`;
+  const names=[...[1,2,3,4,5,6,7].map(i=>'C'+i),...FILTERS.map((f,i)=>'Filter '+(i+1)),'Running Candle','Session Block',...[1,2,5,8].map(i=>'Mandatory: '+CONFS[i]),'Confirmation Count'];
+  $('rep').innerHTML='<tr><th>Naam</th><th>Roki</th><th>Win hoti</th><th>Loss hota</th><th>Sirf isi ne roki (W/L)</th><th>Verdict</th></tr>'+names.map(n=>{
+    const l=rows.filter(r=>r.by.includes(n)),x=count(l),o=count(l.filter(r=>r.by.length===1));
+    const label=n.startsWith('Filter ')?n+' '+FILTERS[n.slice(7)-1]:n;
+    return`<tr><td>${label}</td><td>${x.n}</td><td class="w">${x.w}</td><td class="l">${x.l}</td><td>${o.n} (${o.w}/${o.l})</td><td>${verdict(x)}</td></tr>`}).join('');
+  $('list').innerHTML='<tr><th>Entry Time</th><th>Pair</th><th>Dir</th><th>Price</th><th>Status</th><th>Kisne roka</th><th>Result</th></tr>'+rows.slice(-100).reverse().map(r=>
+    `<tr><td>${time(r.cs)}</td><td>${r.pair}</td><td>${r.dir}</td><td>${r.price}</td><td>${r.taken?'LI':'BLOCK'}</td><td>${r.by.join(', ')}</td><td class="${r.res==='WIN'?'w':r.res==='LOSS'?'l':''}">${r.res}</td></tr>`).join('');
+}
+async function loop(){
+  if(!on||busy)return;
+  const cs=Math.floor(now()/60000)*60000+60000,s=60-(cs-now())/1000,at=+$('sec').value;
+  if(s<at||s>at+3||done===cs){$('status').textContent=`Chal raha hai. Agla scan second ${at} par. Saved: ${rows.length}`;return}
+  done=cs;busy=true;
+  try{const n=await scan(cs);$('status').textContent=`${n} pairs check hue.`}catch(e){$('status').textContent=e.message}
+  busy=false;
+}
+$('start').onclick=async()=>{
+  on=!on;$('start').textContent=on?'Stop':'Start';
+  if(!on){$('status').textContent='Band hai.';if(lock)lock.release();return}
+  try{await open();const t=Date.now(),j=await ask({time:1});off=j.time*1000+500-(t+Date.now())/2}catch(e){$('status').textContent=e.message}
+  loadNews();try{lock=await navigator.wakeLock.request('screen')}catch(e){}
+};
+$('clear').onclick=e=>{const b=e.target;if(b.textContent!=='Pakka? Dobara dabayein'){b.textContent='Pakka? Dobara dabayein';setTimeout(()=>b.textContent='Clear Data',4000);return}
+  rows=[];save();paint();b.textContent='Clear Data'};
+$('csv').onclick=()=>{
+  const q=v=>'"'+String(v??'').replace(/"/g,'""')+'"';
+  const out=[['Entry Time','Pair','Direction','Entry Price','Close','Status','Blocked By','Result'],...rows.map(r=>[new Date(r.cs).toISOString(),r.pair,r.dir,r.price,r.close,r.taken?'TAKEN':'BLOCKED',r.by.join(' + '),r.res])];
+  const a=document.createElement('a');a.href=URL.createObjectURL(new Blob(['\ufeff'+out.map(r=>r.map(q).join(',')).join('\n')],{type:'text/csv'}));a.download='test-audit.csv';a.click();
+};
+setInterval(loop,500);setInterval(resolve,10000);setInterval(loadNews,3600000);paint();resolve();
+</script>
+</body>
+</html>
